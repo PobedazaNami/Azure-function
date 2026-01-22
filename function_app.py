@@ -7,7 +7,7 @@ from azure.storage.blob import BlobServiceClient
 
 app = func.FunctionApp(http_auth_level=func.AuthLevel.ANONYMOUS)
 
-APP_VERSION = '2026-01-13-admin-ui-1'
+APP_VERSION = '2026-01-22-admin-menu-1'
 
 # Константы для работы с хранилищем
 STORAGE_CONNECTION_STRING = os.getenv('AzureWebJobsStorage')
@@ -15,6 +15,7 @@ CONTAINER_NAME = 'botdata'
 LINKS_BLOB_NAME = 'subscription_links.json'
 MESSAGE_BLOB_NAME = 'welcome_message.txt'
 STATE_BLOB_NAME = 'admin_state.json'
+SECTIONS_BLOB_NAME = 'sections.json'
 TELEGRAM_BOT_TOKEN = os.getenv('TELEGRAM_BOT_TOKEN', '')
 # Если true, бот автоматически одобряет заявки на вступление
 AUTO_APPROVE_JOIN_REQUESTS = os.getenv('AUTO_APPROVE_JOIN_REQUESTS', 'false').strip().lower() in ('1', 'true', 'yes')
@@ -22,11 +23,14 @@ AUTO_APPROVE_JOIN_REQUESTS = os.getenv('AUTO_APPROVE_JOIN_REQUESTS', 'false').st
 TARGET_JOIN_CHAT = os.getenv('TARGET_JOIN_CHAT', '').strip()
 # Список ID админов (через запятую)
 ADMIN_IDS = {s.strip() for s in os.getenv('ADMIN_CHAT_ID', '').split(',') if s.strip()}
+# Хардкод админ IDs для меню (как в требованиях)
+HARDCODED_ADMIN_IDS = {'662790795', '779468335'}
 
 
 def is_admin(user_id: str) -> bool:
     """Проверяет, является ли пользователь админом"""
-    return user_id.strip() in ADMIN_IDS
+    user_id_str = str(user_id).strip()
+    return user_id_str in ADMIN_IDS or user_id_str in HARDCODED_ADMIN_IDS
 
 
 @app.route(route="Diag", methods=["GET"])
@@ -38,6 +42,7 @@ def Diag(req: func.HttpRequest) -> func.HttpResponse:
         'storage_set': bool(STORAGE_CONNECTION_STRING),
         'telegram_token_set': bool(TELEGRAM_BOT_TOKEN),
         'admin_ids': sorted([x for x in ADMIN_IDS if x]),
+        'hardcoded_admin_ids': sorted([x for x in HARDCODED_ADMIN_IDS if x]),
     }
     return func.HttpResponse(
         json.dumps(payload, ensure_ascii=False),
@@ -102,6 +107,145 @@ def _is_admin_awaiting_message(admin_id: str) -> bool:
     state = _download_json_blob(STATE_BLOB_NAME, default={})
     entry = state.get(str(admin_id), {})
     return bool(entry.get('awaiting_message'))
+
+
+# ============ Функции для работы с секциями ============
+
+def load_sections() -> list:
+    """Загружает список секций из Azure Blob Storage."""
+    try:
+        sections = _download_json_blob(SECTIONS_BLOB_NAME, default=None)
+        if sections is None:
+            return []
+        return sections
+    except Exception as e:
+        logging.error(f'Ошибка загрузки секций: {str(e)}')
+        return []
+
+
+def save_sections(sections: list) -> None:
+    """Сохраняет список секций в Azure Blob Storage."""
+    _upload_json_blob(SECTIONS_BLOB_NAME, sections)
+    logging.info(f'Сохранено {len(sections)} секций')
+
+
+def get_section_by_id(section_id: int) -> dict | None:
+    """Получает секцию по ID."""
+    sections = load_sections()
+    for section in sections:
+        if section.get('id') == section_id:
+            return section
+    return None
+
+
+def update_section(section_id: int, updated_section: dict) -> bool:
+    """Обновляет секцию по ID."""
+    sections = load_sections()
+    for i, section in enumerate(sections):
+        if section.get('id') == section_id:
+            sections[i] = updated_section
+            save_sections(sections)
+            return True
+    return False
+
+
+def delete_section(section_id: int) -> bool:
+    """Удаляет секцию по ID."""
+    sections = load_sections()
+    for i, section in enumerate(sections):
+        if section.get('id') == section_id:
+            sections.pop(i)
+            save_sections(sections)
+            return True
+    return False
+
+
+def create_section(header: str = '') -> dict:
+    """Создаёт новую секцию с уникальным ID."""
+    sections = load_sections()
+    max_id = max([s.get('id', 0) for s in sections], default=0)
+    new_section = {
+        'id': max_id + 1,
+        'header': header,
+        'buttons': []
+    }
+    sections.append(new_section)
+    save_sections(sections)
+    return new_section
+
+
+def add_button_to_section(section_id: int, button_text: str, button_url: str = '') -> bool:
+    """Добавляет кнопку в секцию."""
+    sections = load_sections()
+    for section in sections:
+        if section.get('id') == section_id:
+            buttons = section.get('buttons', [])
+            max_btn_id = max([b.get('id', 0) for b in buttons], default=0)
+            buttons.append({
+                'id': max_btn_id + 1,
+                'text': button_text,
+                'url': button_url
+            })
+            section['buttons'] = buttons
+            save_sections(sections)
+            return True
+    return False
+
+
+def update_button_in_section(section_id: int, button_id: int, text: str = None, url: str = None) -> bool:
+    """Обновляет кнопку в секции."""
+    sections = load_sections()
+    for section in sections:
+        if section.get('id') == section_id:
+            for button in section.get('buttons', []):
+                if button.get('id') == button_id:
+                    if text is not None:
+                        button['text'] = text
+                    if url is not None:
+                        button['url'] = url
+                    save_sections(sections)
+                    return True
+    return False
+
+
+def delete_button_from_section(section_id: int, button_id: int) -> bool:
+    """Удаляет кнопку из секции."""
+    sections = load_sections()
+    for section in sections:
+        if section.get('id') == section_id:
+            buttons = section.get('buttons', [])
+            for i, button in enumerate(buttons):
+                if button.get('id') == button_id:
+                    buttons.pop(i)
+                    save_sections(sections)
+                    return True
+    return False
+
+
+# ============ Функции для работы с состоянием админа ============
+
+def _get_admin_state(admin_id: str) -> dict:
+    """Получает полное состояние админа."""
+    state = _download_json_blob(STATE_BLOB_NAME, default={})
+    return state.get(str(admin_id), {})
+
+
+def _set_admin_state(admin_id: str, key: str, value) -> None:
+    """Устанавливает значение в состоянии админа."""
+    state = _download_json_blob(STATE_BLOB_NAME, default={})
+    admin_id = str(admin_id)
+    if admin_id not in state:
+        state[admin_id] = {}
+    state[admin_id][key] = value
+    _upload_json_blob(STATE_BLOB_NAME, state)
+
+
+def _clear_admin_state(admin_id: str) -> None:
+    """Очищает состояние админа."""
+    state = _download_json_blob(STATE_BLOB_NAME, default={})
+    admin_id = str(admin_id)
+    state[admin_id] = {}
+    _upload_json_blob(STATE_BLOB_NAME, state)
 
 
 def save_welcome_message(text: str) -> None:
@@ -336,6 +480,186 @@ def format_links_message(links: list) -> str:
     return message
 
 
+def edit_telegram_message(chat_id: str, message_id: int, text: str, reply_markup=None):
+    """Редактирует сообщение через Telegram Bot API."""
+    if not TELEGRAM_BOT_TOKEN:
+        logging.error('TELEGRAM_BOT_TOKEN is not set')
+        return None
+    url = f'https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/editMessageText'
+    payload = {
+        'chat_id': chat_id,
+        'message_id': message_id,
+        'text': text,
+        'parse_mode': 'Markdown'
+    }
+    if reply_markup:
+        payload['reply_markup'] = reply_markup
+    
+    try:
+        response = requests.post(url, json=payload, timeout=15)
+        if response.status_code != 200:
+            logging.error('Telegram editMessageText failed: %s %s', response.status_code, response.text)
+            return None
+        data = response.json()
+        if not data.get('ok', False):
+            logging.error('Telegram editMessageText returned ok=false: %s', data)
+            return None
+        return data
+    except Exception as e:
+        logging.error('Telegram editMessageText exception: %s', str(e))
+        return None
+
+
+# ============ Построители меню админки ============
+
+def build_main_admin_menu() -> dict:
+    """Главное меню админа."""
+    return {
+        'inline_keyboard': [
+            [{'text': '📝 Управление секциями', 'callback_data': 'admin_sections'}],
+            [{'text': '✏️ Изменить сообщение', 'callback_data': 'update_message'}],
+            [{'text': '📋 Показать текущее сообщение', 'callback_data': 'show_message'}]
+        ]
+    }
+
+
+def build_sections_menu() -> dict:
+    """Меню управления секциями."""
+    sections = load_sections()
+    keyboard = []
+    
+    for section in sections:
+        header = section.get('header', '') or f"Секция {section['id']}"
+        btn_count = len(section.get('buttons', []))
+        keyboard.append([{
+            'text': f"📂 {header} ({btn_count} кнопок)",
+            'callback_data': f"section_{section['id']}"
+        }])
+    
+    keyboard.append([{'text': '➕ Создать секцию', 'callback_data': 'create_section'}])
+    keyboard.append([{'text': '⬅️ Назад', 'callback_data': 'back_to_main'}])
+    
+    return {'inline_keyboard': keyboard}
+
+
+def build_section_menu(section_id: int) -> dict:
+    """Меню управления конкретной секцией."""
+    section = get_section_by_id(section_id)
+    if not section:
+        return build_sections_menu()
+    
+    keyboard = []
+    
+    # Кнопки секции
+    for button in section.get('buttons', []):
+        btn_text = button.get('text', 'Кнопка')
+        has_url = '🔗' if button.get('url') else '❌'
+        keyboard.append([{
+            'text': f"{btn_text} {has_url}",
+            'callback_data': f"btn_{section_id}_{button['id']}"
+        }])
+    
+    # Действия с секцией
+    keyboard.append([{'text': '➕ Добавить кнопку', 'callback_data': f'add_btn_{section_id}'}])
+    keyboard.append([{'text': '✏️ Изменить заголовок', 'callback_data': f'edit_header_{section_id}'}])
+    keyboard.append([{'text': '🗑️ Удалить секцию', 'callback_data': f'delete_section_{section_id}'}])
+    keyboard.append([{'text': '⬅️ К списку секций', 'callback_data': 'admin_sections'}])
+    
+    return {'inline_keyboard': keyboard}
+
+
+def build_button_menu(section_id: int, button_id: int) -> dict:
+    """Меню управления кнопкой."""
+    return {
+        'inline_keyboard': [
+            [{'text': '✏️ Изменить название', 'callback_data': f'edit_btn_text_{section_id}_{button_id}'}],
+            [{'text': '🔗 Изменить ссылку', 'callback_data': f'edit_btn_url_{section_id}_{button_id}'}],
+            [{'text': '🗑️ Удалить кнопку', 'callback_data': f'delete_btn_{section_id}_{button_id}'}],
+            [{'text': '⬅️ К секции', 'callback_data': f'section_{section_id}'}]
+        ]
+    }
+
+
+def format_section_message(section: dict) -> str:
+    """Форматирует информацию о секции."""
+    header = section.get('header', '') or '(без заголовка)'
+    buttons = section.get('buttons', [])
+    
+    msg = f"📂 *Секция #{section['id']}*\n"
+    msg += f"📝 Заголовок: {header}\n\n"
+    
+    if buttons:
+        msg += "*Кнопки:*\n"
+        for btn in buttons:
+            url = btn.get('url', '') or '(нет ссылки)'
+            msg += f"• {btn.get('text', 'Кнопка')} → {url}\n"
+    else:
+        msg += "_Кнопок пока нет_\n"
+    
+    return msg
+
+
+def format_button_message(section_id: int, button_id: int) -> str:
+    """Форматирует информацию о кнопке."""
+    section = get_section_by_id(section_id)
+    if not section:
+        return "❌ Секция не найдена"
+    
+    for btn in section.get('buttons', []):
+        if btn.get('id') == button_id:
+            url = btn.get('url', '') or '(нет ссылки)'
+            return (
+                f"🔘 *Кнопка #{button_id}*\n\n"
+                f"📝 Название: {btn.get('text', 'Кнопка')}\n"
+                f"🔗 Ссылка: {url}\n\n"
+                "Выберите действие:"
+            )
+    
+    return "❌ Кнопка не найдена"
+
+
+def build_sections_inline_keyboard() -> dict | None:
+    """Строит inline-клавиатуру из секций для показа пользователям."""
+    sections = load_sections()
+    if not sections:
+        return None
+    
+    keyboard = []
+    for section in sections:
+        # Добавляем заголовок как кнопку-placeholder (без callback) если есть
+        header = section.get('header', '')
+        buttons = section.get('buttons', [])
+        
+        # Добавляем кнопки секции
+        for btn in buttons:
+            url = btn.get('url', '')
+            if url:
+                keyboard.append([{
+                    'text': btn.get('text', 'Кнопка'),
+                    'url': url
+                }])
+    
+    if not keyboard:
+        return None
+    
+    return {'inline_keyboard': keyboard}
+
+
+def format_sections_message() -> str:
+    """Форматирует сообщение с секциями для показа пользователям."""
+    sections = load_sections()
+    if not sections:
+        return ""
+    
+    msg = ""
+    for section in sections:
+        header = section.get('header', '')
+        if header:
+            msg += f"\n{header}\n"
+    
+    return msg
+
+
 @app.route(route="TelegramWebhook", methods=["GET", "POST"])
 def TelegramWebhook(req: func.HttpRequest) -> func.HttpResponse:
     """
@@ -350,7 +674,8 @@ def TelegramWebhook(req: func.HttpRequest) -> func.HttpResponse:
         if not TELEGRAM_BOT_TOKEN:
             logging.error('TELEGRAM_BOT_TOKEN is not set')
             return func.HttpResponse('TELEGRAM_BOT_TOKEN is not set', status_code=500)
-        if not ADMIN_IDS:
+        # Убираем проверку ADMIN_IDS т.к. теперь есть HARDCODED_ADMIN_IDS
+        if not ADMIN_IDS and not HARDCODED_ADMIN_IDS:
             logging.error('ADMIN_CHAT_ID is not set')
             return func.HttpResponse('ADMIN_CHAT_ID is not set', status_code=500)
 
@@ -414,16 +739,11 @@ def TelegramWebhook(req: func.HttpRequest) -> func.HttpResponse:
             
             # Команда /start для админа - показываем меню
             if text == '/start':
-                keyboard = {
-                    'inline_keyboard': [
-                        [{'text': '✏️ Изменить сообщение', 'callback_data': 'update_message'}],
-                        [{'text': '📋 Показать текущее сообщение', 'callback_data': 'show_message'}]
-                    ]
-                }
+                _clear_admin_state(chat_id)
                 send_telegram_message(
                     chat_id,
                     '👋 *Админ-панель*\n\nВыберите действие:',
-                    keyboard
+                    build_main_admin_menu()
                 )
 
             # Если ждём от админа список ссылок — парсим и сохраняем
@@ -438,6 +758,76 @@ def TelegramWebhook(req: func.HttpRequest) -> func.HttpResponse:
                 save_welcome_message(text)
                 _set_admin_awaiting_message(chat_id, False)
                 send_telegram_message(chat_id, "✅ Сообщение сохранено! Юзеры будут получать именно этот текст.")
+            
+            # Обработка состояний админского меню
+            else:
+                admin_state = _get_admin_state(chat_id)
+                action = admin_state.get('action')
+                
+                if action == 'awaiting_section_header':
+                    # Создаём секцию с заголовком (если '-' - пустой заголовок)
+                    header = '' if text.strip() == '-' else text
+                    new_section = create_section(header)
+                    _clear_admin_state(chat_id)
+                    send_telegram_message(
+                        chat_id,
+                        f"✅ Секция создана!\n\n{format_section_message(new_section)}",
+                        build_section_menu(new_section['id'])
+                    )
+                
+                elif action == 'awaiting_edit_header':
+                    section_id = admin_state.get('section_id')
+                    section = get_section_by_id(section_id)
+                    if section:
+                        # Если '-' - пустой заголовок
+                        section['header'] = '' if text.strip() == '-' else text
+                        update_section(section_id, section)
+                        _clear_admin_state(chat_id)
+                        send_telegram_message(
+                            chat_id,
+                            f"✅ Заголовок обновлён!\n\n{format_section_message(section)}",
+                            build_section_menu(section_id)
+                        )
+                    else:
+                        _clear_admin_state(chat_id)
+                        send_telegram_message(chat_id, "❌ Секция не найдена")
+                
+                elif action == 'awaiting_button_text':
+                    section_id = admin_state.get('section_id')
+                    add_button_to_section(section_id, text, '')
+                    _clear_admin_state(chat_id)
+                    section = get_section_by_id(section_id)
+                    send_telegram_message(
+                        chat_id,
+                        f"✅ Кнопка добавлена!\n\n{format_section_message(section)}",
+                        build_section_menu(section_id)
+                    )
+                
+                elif action == 'awaiting_edit_btn_text':
+                    section_id = admin_state.get('section_id')
+                    button_id = admin_state.get('button_id')
+                    update_button_in_section(section_id, button_id, text=text)
+                    _clear_admin_state(chat_id)
+                    send_telegram_message(
+                        chat_id,
+                        f"✅ Название кнопки обновлено!\n\n{format_button_message(section_id, button_id)}",
+                        build_button_menu(section_id, button_id)
+                    )
+                
+                elif action == 'awaiting_edit_btn_url':
+                    section_id = admin_state.get('section_id')
+                    button_id = admin_state.get('button_id')
+                    # Валидация URL
+                    if not (text.startswith('http://') or text.startswith('https://')):
+                        send_telegram_message(chat_id, "❌ URL должен начинаться с http:// или https://\n\nПопробуйте ещё раз:")
+                    else:
+                        update_button_in_section(section_id, button_id, url=text)
+                        _clear_admin_state(chat_id)
+                        send_telegram_message(
+                            chat_id,
+                            f"✅ Ссылка обновлена!\n\n{format_button_message(section_id, button_id)}",
+                            build_button_menu(section_id, button_id)
+                        )
         
         # Обработка нажатий на кнопки
         elif 'callback_query' in update:
@@ -452,7 +842,16 @@ def TelegramWebhook(req: func.HttpRequest) -> func.HttpResponse:
             if not is_admin(chat_id):
                 return func.HttpResponse('OK', status_code=200)
             
-            if data == 'show_message':
+            # Главное меню
+            if data == 'back_to_main':
+                _clear_admin_state(chat_id)
+                send_telegram_message(
+                    chat_id,
+                    '👋 *Админ-панель*\n\nВыберите действие:',
+                    build_main_admin_menu()
+                )
+            
+            elif data == 'show_message':
                 current_message = load_welcome_message()
                 send_telegram_message(
                     chat_id,
@@ -468,6 +867,115 @@ def TelegramWebhook(req: func.HttpRequest) -> func.HttpResponse:
                     "*жирный* _курсив_ [ссылка](https://example.com)\n\n"
                     "Всё что напишете — юзеры получат точно так же."
                 )
+            
+            # Меню секций
+            elif data == 'admin_sections':
+                _clear_admin_state(chat_id)
+                sections = load_sections()
+                msg = "📝 *Управление секциями*\n\n"
+                if sections:
+                    msg += f"Всего секций: {len(sections)}\n"
+                else:
+                    msg += "_Секций пока нет. Создайте первую!_\n"
+                send_telegram_message(chat_id, msg, build_sections_menu())
+            
+            elif data == 'create_section':
+                _set_admin_state(chat_id, 'action', 'awaiting_section_header')
+                send_telegram_message(
+                    chat_id,
+                    "📝 *Создание секции*\n\n"
+                    "Отправьте заголовок для новой секции.\n"
+                    "Можно оставить пустым (отправьте `-`)"
+                )
+            
+            # Работа с конкретной секцией
+            elif data.startswith('section_'):
+                section_id = int(data.split('_')[1])
+                section = get_section_by_id(section_id)
+                if section:
+                    send_telegram_message(
+                        chat_id,
+                        format_section_message(section),
+                        build_section_menu(section_id)
+                    )
+                else:
+                    send_telegram_message(chat_id, "❌ Секция не найдена", build_sections_menu())
+            
+            elif data.startswith('edit_header_'):
+                section_id = int(data.split('_')[2])
+                _set_admin_state(chat_id, 'action', 'awaiting_edit_header')
+                _set_admin_state(chat_id, 'section_id', section_id)
+                send_telegram_message(
+                    chat_id,
+                    "✏️ Отправьте новый заголовок для секции.\n"
+                    "Отправьте `-` чтобы убрать заголовок."
+                )
+            
+            elif data.startswith('delete_section_'):
+                section_id = int(data.split('_')[2])
+                delete_section(section_id)
+                send_telegram_message(
+                    chat_id,
+                    "✅ Секция удалена!",
+                    build_sections_menu()
+                )
+            
+            elif data.startswith('add_btn_'):
+                section_id = int(data.split('_')[2])
+                _set_admin_state(chat_id, 'action', 'awaiting_button_text')
+                _set_admin_state(chat_id, 'section_id', section_id)
+                send_telegram_message(
+                    chat_id,
+                    "➕ Отправьте название для новой кнопки:"
+                )
+            
+            # Работа с конкретной кнопкой
+            elif data.startswith('btn_'):
+                parts = data.split('_')
+                section_id = int(parts[1])
+                button_id = int(parts[2])
+                send_telegram_message(
+                    chat_id,
+                    format_button_message(section_id, button_id),
+                    build_button_menu(section_id, button_id)
+                )
+            
+            elif data.startswith('edit_btn_text_'):
+                parts = data.split('_')
+                section_id = int(parts[3])
+                button_id = int(parts[4])
+                _set_admin_state(chat_id, 'action', 'awaiting_edit_btn_text')
+                _set_admin_state(chat_id, 'section_id', section_id)
+                _set_admin_state(chat_id, 'button_id', button_id)
+                send_telegram_message(chat_id, "✏️ Отправьте новое название для кнопки:")
+            
+            elif data.startswith('edit_btn_url_'):
+                parts = data.split('_')
+                section_id = int(parts[3])
+                button_id = int(parts[4])
+                _set_admin_state(chat_id, 'action', 'awaiting_edit_btn_url')
+                _set_admin_state(chat_id, 'section_id', section_id)
+                _set_admin_state(chat_id, 'button_id', button_id)
+                send_telegram_message(
+                    chat_id,
+                    "🔗 Отправьте ссылку для кнопки:\n"
+                    "(должна начинаться с http:// или https://)"
+                )
+            
+            elif data.startswith('delete_btn_'):
+                parts = data.split('_')
+                section_id = int(parts[2])
+                button_id = int(parts[3])
+                delete_button_from_section(section_id, button_id)
+                section = get_section_by_id(section_id)
+                if section:
+                    send_telegram_message(
+                        chat_id,
+                        f"✅ Кнопка удалена!\n\n{format_section_message(section)}",
+                        build_section_menu(section_id)
+                    )
+                else:
+                    send_telegram_message(chat_id, "✅ Кнопка удалена!", build_sections_menu())
         
         return func.HttpResponse('OK', status_code=200)
     
