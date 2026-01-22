@@ -248,6 +248,32 @@ def _clear_admin_state(admin_id: str) -> None:
     _upload_json_blob(STATE_BLOB_NAME, state)
 
 
+def _parse_callback_id(data: str, prefix: str, index: int) -> int | None:
+    """Безопасно парсит ID из callback_data."""
+    try:
+        parts = data.split('_')
+        if len(parts) <= index:
+            return None
+        return int(parts[index])
+    except (ValueError, IndexError):
+        return None
+
+
+def _is_valid_url(url: str) -> bool:
+    """Проверяет валидность URL."""
+    if not url:
+        return False
+    if not (url.startswith('http://') or url.startswith('https://')):
+        return False
+    # Проверяем наличие домена
+    try:
+        from urllib.parse import urlparse
+        result = urlparse(url)
+        return bool(result.netloc)
+    except Exception:
+        return False
+
+
 def save_welcome_message(text: str) -> None:
     """Сохраняет текст приветственного сообщения."""
     container_client = _get_container_client()
@@ -675,9 +701,11 @@ def TelegramWebhook(req: func.HttpRequest) -> func.HttpResponse:
             logging.error('TELEGRAM_BOT_TOKEN is not set')
             return func.HttpResponse('TELEGRAM_BOT_TOKEN is not set', status_code=500)
         # Убираем проверку ADMIN_IDS т.к. теперь есть HARDCODED_ADMIN_IDS
-        if not ADMIN_IDS and not HARDCODED_ADMIN_IDS:
-            logging.error('ADMIN_CHAT_ID is not set')
-            return func.HttpResponse('ADMIN_CHAT_ID is not set', status_code=500)
+        # Но сохраняем логику для информирования если нет админов
+        all_admin_ids = ADMIN_IDS.union(HARDCODED_ADMIN_IDS)
+        if not all_admin_ids:
+            logging.error('No admin IDs configured')
+            return func.HttpResponse('No admin IDs configured', status_code=500)
 
         update = req.get_json()
         logging.info(f'Получен update от Telegram: {json.dumps(update)}')
@@ -817,9 +845,15 @@ def TelegramWebhook(req: func.HttpRequest) -> func.HttpResponse:
                 elif action == 'awaiting_edit_btn_url':
                     section_id = admin_state.get('section_id')
                     button_id = admin_state.get('button_id')
-                    # Валидация URL
-                    if not (text.startswith('http://') or text.startswith('https://')):
-                        send_telegram_message(chat_id, "❌ URL должен начинаться с http:// или https://\n\nПопробуйте ещё раз:")
+                    # Улучшенная валидация URL
+                    if not _is_valid_url(text):
+                        send_telegram_message(
+                            chat_id,
+                            "❌ Некорректный URL. Убедитесь что:\n"
+                            "• URL начинается с http:// или https://\n"
+                            "• URL содержит доменное имя\n\n"
+                            "Попробуйте ещё раз:"
+                        )
                     else:
                         update_button_in_section(section_id, button_id, url=text)
                         _clear_admin_state(chat_id)
@@ -890,92 +924,112 @@ def TelegramWebhook(req: func.HttpRequest) -> func.HttpResponse:
             
             # Работа с конкретной секцией
             elif data.startswith('section_'):
-                section_id = int(data.split('_')[1])
-                section = get_section_by_id(section_id)
-                if section:
-                    send_telegram_message(
-                        chat_id,
-                        format_section_message(section),
-                        build_section_menu(section_id)
-                    )
+                section_id = _parse_callback_id(data, 'section_', 1)
+                if section_id is None:
+                    send_telegram_message(chat_id, "❌ Ошибка: неверный формат данных", build_sections_menu())
                 else:
-                    send_telegram_message(chat_id, "❌ Секция не найдена", build_sections_menu())
+                    section = get_section_by_id(section_id)
+                    if section:
+                        send_telegram_message(
+                            chat_id,
+                            format_section_message(section),
+                            build_section_menu(section_id)
+                        )
+                    else:
+                        send_telegram_message(chat_id, "❌ Секция не найдена", build_sections_menu())
             
             elif data.startswith('edit_header_'):
-                section_id = int(data.split('_')[2])
-                _set_admin_state(chat_id, 'action', 'awaiting_edit_header')
-                _set_admin_state(chat_id, 'section_id', section_id)
-                send_telegram_message(
-                    chat_id,
-                    "✏️ Отправьте новый заголовок для секции.\n"
-                    "Отправьте `-` чтобы убрать заголовок."
-                )
+                section_id = _parse_callback_id(data, 'edit_header_', 2)
+                if section_id is None:
+                    send_telegram_message(chat_id, "❌ Ошибка: неверный формат данных", build_sections_menu())
+                else:
+                    _set_admin_state(chat_id, 'action', 'awaiting_edit_header')
+                    _set_admin_state(chat_id, 'section_id', section_id)
+                    send_telegram_message(
+                        chat_id,
+                        "✏️ Отправьте новый заголовок для секции.\n"
+                        "Отправьте `-` чтобы убрать заголовок."
+                    )
             
             elif data.startswith('delete_section_'):
-                section_id = int(data.split('_')[2])
-                delete_section(section_id)
-                send_telegram_message(
-                    chat_id,
-                    "✅ Секция удалена!",
-                    build_sections_menu()
-                )
+                section_id = _parse_callback_id(data, 'delete_section_', 2)
+                if section_id is None:
+                    send_telegram_message(chat_id, "❌ Ошибка: неверный формат данных", build_sections_menu())
+                else:
+                    delete_section(section_id)
+                    send_telegram_message(
+                        chat_id,
+                        "✅ Секция удалена!",
+                        build_sections_menu()
+                    )
             
             elif data.startswith('add_btn_'):
-                section_id = int(data.split('_')[2])
-                _set_admin_state(chat_id, 'action', 'awaiting_button_text')
-                _set_admin_state(chat_id, 'section_id', section_id)
-                send_telegram_message(
-                    chat_id,
-                    "➕ Отправьте название для новой кнопки:"
-                )
+                section_id = _parse_callback_id(data, 'add_btn_', 2)
+                if section_id is None:
+                    send_telegram_message(chat_id, "❌ Ошибка: неверный формат данных", build_sections_menu())
+                else:
+                    _set_admin_state(chat_id, 'action', 'awaiting_button_text')
+                    _set_admin_state(chat_id, 'section_id', section_id)
+                    send_telegram_message(
+                        chat_id,
+                        "➕ Отправьте название для новой кнопки:"
+                    )
             
             # Работа с конкретной кнопкой
             elif data.startswith('btn_'):
-                parts = data.split('_')
-                section_id = int(parts[1])
-                button_id = int(parts[2])
-                send_telegram_message(
-                    chat_id,
-                    format_button_message(section_id, button_id),
-                    build_button_menu(section_id, button_id)
-                )
-            
-            elif data.startswith('edit_btn_text_'):
-                parts = data.split('_')
-                section_id = int(parts[3])
-                button_id = int(parts[4])
-                _set_admin_state(chat_id, 'action', 'awaiting_edit_btn_text')
-                _set_admin_state(chat_id, 'section_id', section_id)
-                _set_admin_state(chat_id, 'button_id', button_id)
-                send_telegram_message(chat_id, "✏️ Отправьте новое название для кнопки:")
-            
-            elif data.startswith('edit_btn_url_'):
-                parts = data.split('_')
-                section_id = int(parts[3])
-                button_id = int(parts[4])
-                _set_admin_state(chat_id, 'action', 'awaiting_edit_btn_url')
-                _set_admin_state(chat_id, 'section_id', section_id)
-                _set_admin_state(chat_id, 'button_id', button_id)
-                send_telegram_message(
-                    chat_id,
-                    "🔗 Отправьте ссылку для кнопки:\n"
-                    "(должна начинаться с http:// или https://)"
-                )
-            
-            elif data.startswith('delete_btn_'):
-                parts = data.split('_')
-                section_id = int(parts[2])
-                button_id = int(parts[3])
-                delete_button_from_section(section_id, button_id)
-                section = get_section_by_id(section_id)
-                if section:
+                section_id = _parse_callback_id(data, 'btn_', 1)
+                button_id = _parse_callback_id(data, 'btn_', 2)
+                if section_id is None or button_id is None:
+                    send_telegram_message(chat_id, "❌ Ошибка: неверный формат данных", build_sections_menu())
+                else:
                     send_telegram_message(
                         chat_id,
-                        f"✅ Кнопка удалена!\n\n{format_section_message(section)}",
-                        build_section_menu(section_id)
+                        format_button_message(section_id, button_id),
+                        build_button_menu(section_id, button_id)
                     )
+            
+            elif data.startswith('edit_btn_text_'):
+                section_id = _parse_callback_id(data, 'edit_btn_text_', 3)
+                button_id = _parse_callback_id(data, 'edit_btn_text_', 4)
+                if section_id is None or button_id is None:
+                    send_telegram_message(chat_id, "❌ Ошибка: неверный формат данных", build_sections_menu())
                 else:
-                    send_telegram_message(chat_id, "✅ Кнопка удалена!", build_sections_menu())
+                    _set_admin_state(chat_id, 'action', 'awaiting_edit_btn_text')
+                    _set_admin_state(chat_id, 'section_id', section_id)
+                    _set_admin_state(chat_id, 'button_id', button_id)
+                    send_telegram_message(chat_id, "✏️ Отправьте новое название для кнопки:")
+            
+            elif data.startswith('edit_btn_url_'):
+                section_id = _parse_callback_id(data, 'edit_btn_url_', 3)
+                button_id = _parse_callback_id(data, 'edit_btn_url_', 4)
+                if section_id is None or button_id is None:
+                    send_telegram_message(chat_id, "❌ Ошибка: неверный формат данных", build_sections_menu())
+                else:
+                    _set_admin_state(chat_id, 'action', 'awaiting_edit_btn_url')
+                    _set_admin_state(chat_id, 'section_id', section_id)
+                    _set_admin_state(chat_id, 'button_id', button_id)
+                    send_telegram_message(
+                        chat_id,
+                        "🔗 Отправьте ссылку для кнопки:\n"
+                        "(должна начинаться с http:// или https://)"
+                    )
+            
+            elif data.startswith('delete_btn_'):
+                section_id = _parse_callback_id(data, 'delete_btn_', 2)
+                button_id = _parse_callback_id(data, 'delete_btn_', 3)
+                if section_id is None or button_id is None:
+                    send_telegram_message(chat_id, "❌ Ошибка: неверный формат данных", build_sections_menu())
+                else:
+                    delete_button_from_section(section_id, button_id)
+                    section = get_section_by_id(section_id)
+                    if section:
+                        send_telegram_message(
+                            chat_id,
+                            f"✅ Кнопка удалена!\n\n{format_section_message(section)}",
+                            build_section_menu(section_id)
+                        )
+                    else:
+                        send_telegram_message(chat_id, "✅ Кнопка удалена!", build_sections_menu())
         
         return func.HttpResponse('OK', status_code=200)
     
